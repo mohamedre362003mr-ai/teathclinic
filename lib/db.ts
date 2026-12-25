@@ -74,9 +74,17 @@ export function withLock<T>(fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
+function supabaseHeaders(cfg: { key: string }): Record<string, string> {
+  // مفاتيح Supabase الجديدة sb_secret_... ليست JWT وتُرسل في apikey فقط،
+  // أما service_role القديم فيُرسل في apikey وAuthorization معًا.
+  return cfg.key.startsWith("sb_")
+    ? { apikey: cfg.key }
+    : { apikey: cfg.key, Authorization: `Bearer ${cfg.key}` };
+}
+
 async function loadFromSupabase(cfg: { url: string; key: string }): Promise<ClinicState | null> {
   const res = await fetch(`${cfg.url}/rest/v1/${TABLE}?id=eq.${ROW_ID}&select=data`, {
-    headers: { apikey: cfg.key, Authorization: `Bearer ${cfg.key}` },
+    headers: supabaseHeaders(cfg),
     cache: "no-store",
   });
   if (!res.ok) {
@@ -94,8 +102,7 @@ async function saveToSupabase(cfg: { url: string; key: string }, state: ClinicSt
   const res = await fetch(`${cfg.url}/rest/v1/${TABLE}`, {
     method: "POST",
     headers: {
-      apikey: cfg.key,
-      Authorization: `Bearer ${cfg.key}`,
+      ...supabaseHeaders(cfg),
       "Content-Type": "application/json",
       Prefer: "resolution=merge-duplicates",
     },

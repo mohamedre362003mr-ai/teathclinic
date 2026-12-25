@@ -35,7 +35,9 @@ npm run dev                  # http://localhost:3000
    ده بيعمل جدول `brightbite_state` وبيفعّل Row Level Security وبيقفل الوصول العام عنه.
 3. من إعدادات المشروع **API** انسخ:
    - **Project URL** وحطه في `SUPABASE_URL`.
-   - **service_role / secret key** وحطه في `SUPABASE_SERVICE_ROLE_KEY`.
+   - من **Settings > API Keys** انسخ **Secret key** اللي بيبدأ بـ`sb_secret_` وحطه في `SUPABASE_SERVICE_ROLE_KEY`
+     (لو ظهر عندك النظام القديم، انسخ `service_role` بدلًا منه؛ الكود بيدعم الاتنين).
+     ما تستخدمش Publishable/anon key، ولا كلمة مرور قاعدة البيانات.
 4. المفتاح السري ده للخادم فقط: ما يتحطش في GitHub ولا الشات ولا أي متغير يبدأ بـ`NEXT_PUBLIC_`.
    المتصفح ما بيكلمش Supabase مباشرة أصلًا؛ كل القراءة والكتابة من API الموقع بعد التحقق من الجلسة والصلاحية.
 
@@ -93,7 +95,7 @@ npm run dev                  # http://localhost:3000
 - مفاتيح التكاملات مشفرة **AES-256-GCM** وبتظهر مقنعة بس في الأدمن.
   تغيير `SESSION_SECRET` بعد حفظ مفاتيح تكاملات بيخلي فكها مستحيل، فخليه ثابتًا واعمل له نسخة آمنة عندك.
 - هيدرز أمان على كل الصفحات: CSP وHSTS ومنع التضمين في إطارات و`nosniff` وReferrer وPermissions Policy.
-- جدول Supabase مقفول بـRLS ومن غير أي سياسة وصول عام؛ الوصول من خادم الموقع فقط بمفتاح service_role.
+- جدول Supabase مقفول بـRLS ومن غير أي سياسة وصول عام؛ الوصول من خادم الموقع فقط بالمفتاح السري (sb_secret أو service_role القديم).
 
 ## الأوتوميشن والتكاملات
 
