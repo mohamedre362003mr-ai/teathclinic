@@ -39,18 +39,39 @@ npm run dev                  # http://localhost:3000
 4. المفتاح السري ده للخادم فقط: ما يتحطش في GitHub ولا الشات ولا أي متغير يبدأ بـ`NEXT_PUBLIC_`.
    المتصفح ما بيكلمش Supabase مباشرة أصلًا؛ كل القراءة والكتابة من API الموقع بعد التحقق من الجلسة والصلاحية.
 
-### ثانيًا: الاستضافة
-1. اربط ريبو GitHub بالاستضافة (Vercel أو أي استضافة Node/Next.js).
-2. في **Environment Variables** لبيئة Production حط كل المتغيرات اللي في الجدول فوق بقيمك انت:
+### ثانيًا: الاستضافة (بدائل Vercel)
+المشروع Next.js بخادم Node كامل، فبيشتغل على أي استضافة Node/Container تربط GitHub.
+الملفات الجاهزة في الريبو: `Dockerfile` لأي منصة Containers، و`render.yaml` لـRender، و`railway.toml` لـRailway.
+
+**الاختيار المقترح للتيست وسابقة الأعمال:**
+1. **Northflank Sandbox** لو عندك وسيلة دفع للتحقق: خدمتين وJobين مجانًا ضمن حد موارد شهري،
+   Always-on من غير نوم، فالرابط بيفتح على طول وده أنسب لعرض سابقة أعمال.
+   اربط GitHub، اختار البناء من `Dockerfile`، وافتح بورت `3000`، واختار حجم صغير مثل 0.5 vCPU / 1 GB
+   عشان تفضل داخل حد الـSandbox. اعمل Job مجدول كل 15 دقيقة ينادي `/api/cron/automation`
+   بهيدر `Authorization: Bearer <CRON_SECRET>`.
+2. **Railway Free** لو مفيش كارت: ربط GitHub سهل وفيه رصيد استخدام شهري مجاني،
+   لكن الخدمة بتنام بعد 5–10 دقائق خمول والكرون مش متاح في Free.
+   حط `NEXT_TELEMETRY_DISABLED=1` عشان الخدمة تنام فعلًا وما تستهلكش الرصيد.
+   خطة Hobby المدفوعة بتشغّل Always-on والكرون.
+3. **Render Free** لو عايز أبسط إعداد ومن غير كارت: استخدم Blueprint من `render.yaml`.
+   العيب إن الخدمة بتنام بعد 15 دقيقة والفتحة الأولى بعدها ممكن تاخد حوالي دقيقة،
+   والكرون المدفوع منفصل؛ البديل المجاني خدمة Cron خارجية تنادي نقطة الأوتوميشن بالهيدر السري.
+
+**خطوات عامة لأي اختيار:**
+1. اربط ريبو GitHub واختار فرع `main`.
+2. Build: `npm ci && npm run build` — Start: `npm start` — Port: اللي المنصة بتديه في `PORT`
+   (في Docker البورت الافتراضي `3000`).
+3. في **Environment Variables** لبيئة Production حط كل المتغيرات اللي في الجدول فوق بقيمك انت:
    `ADMIN_EMAIL` و`ADMIN_PASSWORD` و`SESSION_SECRET` و`CRON_SECRET` و`SUPABASE_URL` و`SUPABASE_SERVICE_ROLE_KEY`.
-   خلي `SESSION_SECRET` و`CRON_SECRET` قيمتين عشوائيتين مختلفتين وطويلتين.
-3. اعمل Deploy، وبعد أي تعديل في متغيرات البيئة اعمل Redeploy عشان القيم الجديدة تتفعل.
-4. افتح `/api/health`: لازم يرجع `"storage":"supabase"` و`"persistent":true`.
+   خلي `SESSION_SECRET` و`CRON_SECRET` قيمتين عشوائيتين مختلفتين وطويلتين، وزوّد `NEXT_TELEMETRY_DISABLED=1`.
+4. اعمل Deploy، وبعد أي تعديل في متغيرات البيئة اعمل Redeploy عشان القيم الجديدة تتفعل.
+5. افتح `/api/health`: لازم يرجع `"storage":"supabase"` و`"persistent":true`.
    لو رجع 503، يبقى متغير ناقص أو جدول Supabase لسه ما اتعملش — والموقع مش هيحفظ لوكال بدلًا منه.
-5. ادخل `/admin` بـ`ADMIN_EMAIL` و`ADMIN_PASSWORD` اللي حطيتهم في الاستضافة، وراجع الخدمات والأسعار
+6. ادخل `/admin` بـ`ADMIN_EMAIL` و`ADMIN_PASSWORD` اللي حطيتهم في الاستضافة، وراجع الخدمات والأسعار
    والأطباء والإعدادات، وامسح المواعيد المقفولة التجريبية من صفحة «المواعيد والإغلاق».
-6. `vercel.json` بيجدول الأوتوميشن كل 15 دقيقة على `/api/cron/automation`،
-   والنقطة مقفولة بـ`CRON_SECRET` (Vercel بيبعته Bearer تلقائيًا لما المتغير موجود).
+7. الأوتوميشن المجدول محتاج نداء كل 15 دقيقة على `GET /api/cron/automation`
+   بهيدر `Authorization: Bearer <CRON_SECRET>`، سواء من Job المنصة أو خدمة Cron خارجية.
+   الحجز نفسه بيعالج التأكيد وتنبيه الطبيب فورًا حتى قبل أول نداء مجدول.
 
 ## الأمان وتسجيل الدخول
 
