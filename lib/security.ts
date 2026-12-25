@@ -56,6 +56,7 @@ export function verifySession(token: string | undefined | null): SessionPayload 
   try {
     const payload = JSON.parse(Buffer.from(data, "base64url").toString("utf8")) as SessionPayload;
     if (!payload.exp || payload.exp < Date.now()) return null;
+    if (!["admin", "patient"].includes(payload.role) || !payload.id || !payload.email) return null;
     return payload;
   } catch {
     return null;
@@ -126,4 +127,27 @@ export function isEmail(value: string): boolean {
 
 export function normalizePhone(value: string): string {
   return value.replace(/[^\d+]/g, "").slice(0, 16);
+}
+
+// مقارنة أسرار بزمن ثابت حتى لو الأطوال مختلفة: بنقارن بصمات SHA-256.
+export function safeEqualText(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const ha = crypto.createHash("sha256").update(a).digest();
+  const hb = crypto.createHash("sha256").update(b).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+// حماية CSRF لطلبات المتصفح: POST لازم ييجي من نفس أصل الموقع.
+// في Production غياب Origin وReferer مرفوض، والويبهوكس والكرون ليهم أسرارهم المستقلة.
+export function isSameOriginRequest(req: Request): boolean {
+  const host = (req.headers.get("x-forwarded-host") || req.headers.get("host") || "")
+    .split(",")[0].trim().toLowerCase();
+  if (!host) return process.env.NODE_ENV !== "production";
+  const candidate = req.headers.get("origin") || req.headers.get("referer") || "";
+  if (!candidate) return process.env.NODE_ENV !== "production";
+  try {
+    return new URL(candidate).host.toLowerCase() === host;
+  } catch {
+    return false;
+  }
 }

@@ -148,6 +148,7 @@ export interface ClinicState {
   integrations: Integration[];
   audit: AuditEntry[];
   loginAttempts: Record<string, { count: number; lockedUntil: number }>;
+  rateLimits?: Record<string, { count: number; resetAt: number }>;
 }
 
 export const POSES = [1, 2, 3, 4, 5].map((n) => ({
@@ -408,6 +409,7 @@ export function seedState(): ClinicState {
     integrations,
     audit: [{ id: uid("au"), at: now(), actor: "النظام", action: "إنشاء بيانات العرض", detail: "تم تجهيز الخدمات والأطباء وحجوزات تجريبية" }],
     loginAttempts: {},
+    rateLimits: {},
   };
 }
 

@@ -262,7 +262,7 @@ export default function AdminPage() {
           <div>
             <h1>{SECTIONS.find((s) => s.id === section)?.label}</h1>
             <p>
-              التخزين: {state.storage.storage === "supabase" ? "Supabase دائم ✅" : state.storage.persistent ? "ملف محلي دائم" : "مؤقت على الاستضافة — اربط Supabase عشان البيانات ما تضيعش"}
+              التخزين: {state.storage.storage === "supabase" ? "Supabase دائم ✅ — مفيش تخزين محلي على الاستضافة" : "Supabase غير مضبوط — النظام واقف بأمان لحد ما يتربط"}
             </p>
           </div>
           <button className={styles.btnGhost} style={{ marginInlineStart: "auto" }} disabled={busy}

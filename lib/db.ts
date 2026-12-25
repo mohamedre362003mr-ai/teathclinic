@@ -2,27 +2,68 @@ import { promises as fs } from "fs";
 import path from "path";
 import { ClinicState, seedState } from "./domain";
 
-// التخزين: Supabase (جدول brightbite_state) لو المتغيرات موجودة،
-// غير كده ملف محلي data/db.json، وعلى Vercel من غير Supabase بيقع في /tmp المؤقت.
+// قاعدة البيانات على الاستضافة Supabase فقط.
+// لا يوجد أي fallback لملف محلي أو /tmp في Production: لو إعدادات Supabase ناقصة
+// النظام يقف برسالة واضحة بدل ما يحفظ بيانات المرضى في مكان مؤقت أو غير دائم.
+// الملف المحلي مسموح فقط أثناء التطوير على جهاز المطور (NODE_ENV != production).
 const TABLE = "brightbite_state";
 const ROW_ID = "main";
 
+export class StorageConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StorageConfigError";
+  }
+}
+
+function isProductionHosting() {
+  return process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL);
+}
+
 function supabaseConfig() {
-  const url = process.env.SUPABASE_URL?.replace(/\/$/, "");
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  return url && key ? { url, key } : null;
+  const rawUrl = process.env.SUPABASE_URL?.trim().replace(/\/$/, "");
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (!rawUrl && !key) return null;
+  if (!rawUrl || !key) {
+    throw new StorageConfigError(
+      "إعدادات Supabase ناقصة: لازم SUPABASE_URL وSUPABASE_SERVICE_ROLE_KEY الاتنين يتحطوا في متغيرات بيئة الاستضافة",
+    );
+  }
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    throw new StorageConfigError("SUPABASE_URL غير صحيح: انسخ Project URL من إعدادات مشروع Supabase");
+  }
+  const localDevHost = ["localhost", "127.0.0.1"].includes(url.hostname);
+  if (url.protocol !== "https:" && !(localDevHost && !isProductionHosting())) {
+    throw new StorageConfigError("SUPABASE_URL لازم يكون رابط HTTPS الخاص بمشروع Supabase");
+  }
+  return { url: rawUrl, key };
+}
+
+function requireSupabaseOnHosting() {
+  const cfg = supabaseConfig();
+  if (!cfg && isProductionHosting()) {
+    throw new StorageConfigError(
+      "Supabase غير مضبوط على الاستضافة: شغّل supabase-brightbite.sql وحط SUPABASE_URL وSUPABASE_SERVICE_ROLE_KEY ثم أعد النشر. لا يوجد تخزين محلي على الاستضافة",
+    );
+  }
+  return cfg;
 }
 
 export function storageInfo() {
-  if (supabaseConfig()) return { storage: "supabase", persistent: true };
-  if (process.env.VERCEL) return { storage: "tmp", persistent: false };
-  return { storage: "local-file", persistent: true };
+  try {
+    if (supabaseConfig()) return { storage: "supabase", persistent: true, configured: true };
+  } catch {
+    return { storage: "unconfigured", persistent: false, configured: false };
+  }
+  if (isProductionHosting()) return { storage: "unconfigured", persistent: false, configured: false };
+  return { storage: "local-dev-file", persistent: true, configured: true };
 }
 
-function localFile() {
-  return process.env.VERCEL
-    ? "/tmp/brightbite-db.json"
-    : path.join(process.cwd(), "data", "db.json");
+function localDevFile() {
+  return path.join(process.cwd(), "data", "db.json");
 }
 
 // قفل بسيط داخل العملية عشان الكتابات المتزامنة ما تدوسش على بعض
@@ -38,7 +79,13 @@ async function loadFromSupabase(cfg: { url: string; key: string }): Promise<Clin
     headers: { apikey: cfg.key, Authorization: `Bearer ${cfg.key}` },
     cache: "no-store",
   });
-  if (!res.ok) throw new Error(`Supabase load failed: ${res.status}`);
+  if (!res.ok) {
+    throw new Error(
+      res.status === 404
+        ? "جدول brightbite_state غير موجود في Supabase: شغّل supabase-brightbite.sql في SQL Editor"
+        : `تعذر قراءة قاعدة بيانات Supabase (${res.status})`,
+    );
+  }
   const rows = (await res.json()) as { data: ClinicState }[];
   return rows[0]?.data ?? null;
 }
@@ -54,11 +101,17 @@ async function saveToSupabase(cfg: { url: string; key: string }, state: ClinicSt
     },
     body: JSON.stringify({ id: ROW_ID, data: state, updated_at: new Date().toISOString() }),
   });
-  if (!res.ok) throw new Error(`Supabase save failed: ${res.status} ${await res.text()}`);
+  if (!res.ok) {
+    throw new Error(
+      res.status === 404
+        ? "جدول brightbite_state غير موجود في Supabase: شغّل supabase-brightbite.sql في SQL Editor"
+        : `تعذر حفظ قاعدة بيانات Supabase (${res.status})`,
+    );
+  }
 }
 
 export async function loadState(): Promise<ClinicState> {
-  const cfg = supabaseConfig();
+  const cfg = requireSupabaseOnHosting();
   if (cfg) {
     const existing = await loadFromSupabase(cfg);
     if (existing) return existing;
@@ -66,7 +119,8 @@ export async function loadState(): Promise<ClinicState> {
     await saveToSupabase(cfg, seeded);
     return seeded;
   }
-  const file = localFile();
+  // تطوير محلي فقط، ولا يصل إليه كود الاستضافة أبدًا.
+  const file = localDevFile();
   try {
     const raw = await fs.readFile(file, "utf8");
     return JSON.parse(raw) as ClinicState;
@@ -78,19 +132,19 @@ export async function loadState(): Promise<ClinicState> {
 }
 
 export async function saveState(state: ClinicState): Promise<void> {
-  const cfg = supabaseConfig();
+  const cfg = requireSupabaseOnHosting();
   if (cfg) {
     await saveToSupabase(cfg, state);
     return;
   }
-  const file = localFile();
+  const file = localDevFile();
   await fs.mkdir(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp-${process.pid}`;
   await fs.writeFile(tmp, JSON.stringify(state, null, 2), "utf8");
   await fs.rename(tmp, file);
 }
 
-// قراءة-تعديل-حفظ ذرية داخل العملية
+// قراءة-تعديل-حفظ داخل قفل العملية
 export async function mutate<T>(fn: (state: ClinicState) => T | Promise<T>): Promise<T> {
   return withLock(async () => {
     const state = await loadState();

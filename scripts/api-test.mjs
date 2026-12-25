@@ -1,4 +1,5 @@
-// اختبار API شامل ضد خادم شغال محليًا: npm run build && npm start ثم npm run test:api
+// اختبار API شامل ضد خادم شغال: على الاستضافة لازم Supabase يكون مضبوطًا،
+// ومحليًا شغّل npm run dev عشان ملف التطوير المحلي يشتغل (Production بيرفض اللوكال).
 // بيحتاج ADMIN_EMAIL وADMIN_PASSWORD وCRON_SECRET مضبوطين في بيئة الخادم بنفس القيم هنا
 const BASE = process.env.BASE_URL || "http://localhost:3000";
 const ADMIN_EMAIL = process.env.ADMIN_EMAIL || "admin@test.local";
@@ -14,7 +15,12 @@ function check(name, cond, extra = "") {
 async function call(path, { method = "GET", body, cookie, headers = {} } = {}) {
   const res = await fetch(`${BASE}${path}`, {
     method,
-    headers: { "Content-Type": "application/json", ...(cookie ? { Cookie: cookie } : {}), ...headers },
+    headers: {
+      "Content-Type": "application/json",
+      ...(method === "POST" ? { Origin: BASE } : {}),
+      ...(cookie ? { Cookie: cookie } : {}),
+      ...headers,
+    },
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
@@ -45,6 +51,11 @@ check("family +whitening = 2900", fam3 + svc.whitening.familyPrice === 2900);
 const noAuth = await call("/api/bookings", { method: "POST", body: {
   date: day.date, time: slot.time, serviceIds: ["checkup"], complaint: "وجع", plan: "family", familyMembers: 1 } });
 check("booking without account rejected", noAuth.status === 401, String(noAuth.status));
+
+const csrf = await call("/api/auth/login", { method: "POST",
+  headers: { Origin: "https://evil.example" },
+  body: { email: "x@test.local", password: "whatever-123" } });
+check("cross-origin POST rejected (CSRF)", csrf.status === 403, String(csrf.status));
 
 const email = `patient-${Date.now()}@test.local`;
 const reg = await call("/api/auth/register", { method: "POST", body: {

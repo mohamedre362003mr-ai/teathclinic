@@ -1,14 +1,13 @@
 import { NextResponse } from "next/server";
-import crypto from "crypto";
 import {
   Booking, BookingStatus, ClinicState, OutboxItem, Plan, WEEKDAY_NAMES,
   bookingCode, fillTemplate, nextDays, slotTimesFor, uid,
 } from "@/lib/domain";
-import { loadState, mutate, read, storageInfo } from "@/lib/db";
+import { StorageConfigError, loadState, mutate, read, storageInfo } from "@/lib/db";
 import {
   SESSION_COOKIE, clearCookieHeader, decryptValue, encryptValue, hashPassword,
-  isEmail, maskValue, normalizePhone, readCookie, safeText, sessionCookieHeader,
-  signSession, verifyPassword, verifySession,
+  isEmail, isSameOriginRequest, maskValue, normalizePhone, readCookie, safeEqualText,
+  safeText, sessionCookieHeader, signSession, verifyPassword, verifySession,
 } from "@/lib/security";
 
 export const runtime = "nodejs";
@@ -19,6 +18,22 @@ function json(data: unknown, status = 200, headers: Record<string, string> = {})
 }
 function err(message: string, status = 400) {
   return json({ ok: false, error: message }, status);
+}
+
+function serverError(e: unknown) {
+  if (e instanceof StorageConfigError) return err(e.message, 503);
+  console.error(e);
+  return err(
+    process.env.NODE_ENV === "production"
+      ? "حصلت مشكلة مؤقتة في الخادم، حاول تاني بعد شوية"
+      : `حصلت مشكلة في الخادم: ${(e as Error).message}`,
+    500,
+  );
+}
+
+function requestIp(req: Request): string {
+  return (req.headers.get("x-forwarded-for") || req.headers.get("x-real-ip") || "unknown")
+    .split(",")[0].trim().slice(0, 64) || "unknown";
 }
 
 function session(req: Request) {
@@ -189,6 +204,19 @@ function recordLoginFail(state: ClinicState, key: string) {
   state.loginAttempts[key] = rec;
 }
 
+function consumeRateLimit(state: ClinicState, key: string, limit: number, windowMs: number): boolean {
+  state.rateLimits ??= {};
+  const now = Date.now();
+  const rec = state.rateLimits[key];
+  if (!rec || rec.resetAt <= now) {
+    state.rateLimits[key] = { count: 1, resetAt: now + windowMs };
+    return true;
+  }
+  if (rec.count >= limit) return false;
+  rec.count += 1;
+  return true;
+}
+
 async function body(req: Request): Promise<Record<string, unknown>> {
   try { return (await req.json()) as Record<string, unknown>; } catch { return {}; }
 }
@@ -198,8 +226,12 @@ export async function GET(req: Request, ctx: { params: Promise<{ path: string[] 
   const route = path.join("/");
   try {
     if (route === "health") {
+      const storage = storageInfo();
+      if (!storage.configured) {
+        return err("Supabase غير مضبوط على الاستضافة: شغّل supabase-brightbite.sql وحط SUPABASE_URL وSUPABASE_SERVICE_ROLE_KEY ثم أعد النشر", 503);
+      }
       const state = await loadState();
-      return json({ ok: true, clinic: state.settings.clinicNameEn, ...storageInfo(), time: new Date().toISOString() });
+      return json({ ok: true, clinic: state.settings.clinicNameEn, ...storage, time: new Date().toISOString() });
     }
     if (route === "public") return json({ ok: true, ...await read(publicData) });
     if (route === "me") {
@@ -221,7 +253,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ path: string[] 
       if (!cronSecret) return err("CRON_SECRET غير مضبوط، نقطة الجدولة مقفولة بأمان", 503);
       const auth = req.headers.get("authorization") || "";
       const given = auth.startsWith("Bearer ") ? auth.slice(7) : req.headers.get("x-cron-secret") || "";
-      if (given !== cronSecret) return err("غير مصرح", 401);
+      if (!safeEqualText(given, cronSecret)) return err("غير مصرح", 401);
       const processed = await mutate(async (state) => {
         const n = await processDue(state);
         if (n) audit(state, "النظام", "تشغيل مجدول للأوتوميشن", `اتعالج ${n} عنصر`);
@@ -236,13 +268,17 @@ export async function GET(req: Request, ctx: { params: Promise<{ path: string[] 
     }
     return err("مسار غير موجود", 404);
   } catch (e) {
-    return err(`حصلت مشكلة في الخادم: ${(e as Error).message}`, 500);
+    return serverError(e);
   }
 }
 
 export async function POST(req: Request, ctx: { params: Promise<{ path: string[] }> }) {
   const { path } = await ctx.params;
   const route = path.join("/");
+  const machineRoute = route === "cron/automation" || route.startsWith("webhooks/");
+  if (!machineRoute && !isSameOriginRequest(req)) {
+    return err("طلب مرفوض لحماية الجلسة (CSRF): أعد تحميل الصفحة وحاول من الموقع نفسه", 403);
+  }
   const data = await body(req);
   try {
     // ---------- حسابات المرضى ----------
@@ -256,7 +292,10 @@ export async function POST(req: Request, ctx: { params: Promise<{ path: string[]
       if (phone.replace(/\D/g, "").length < 10) return err("اكتب رقم موبايل صحيح");
       if (password.length < 8) return err("كلمة المرور 8 حروف أو أرقام على الأقل");
       const result = await mutate((state) => {
-        if (state.patients.some((p) => p.email === email && p.passwordHash)) return { error: "الإيميل ده مسجل قبل كده، سجل دخول" };
+        if (!consumeRateLimit(state, `register:${requestIp(req)}`, 5, 60 * 60 * 1000)) {
+          return { error: "محاولات إنشاء حساب كتير من نفس الاتصال، استنى شوية", status: 429 };
+        }
+        if (state.patients.some((p) => p.email === email && p.passwordHash)) return { error: "الإيميل ده مسجل قبل كده، سجل دخول", status: 409 };
         const existing = state.patients.find((p) => p.email === email);
         const patient = existing || {
           id: uid("pt"), name, email, phone, passwordHash: "", notes: "",
@@ -268,7 +307,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ path: string[]
         audit(state, name, "إنشاء حساب مريض", email);
         return { patient };
       });
-      if ("error" in result) return err(result.error as string, 409);
+      if ("error" in result) return err(result.error as string, (result.status as number) || 409);
       const p = result.patient!;
       const token = signSession({ role: "patient", id: p.id, email: p.email, name: p.name });
       return json({ ok: true, user: { role: "patient", id: p.id, email: p.email, name: p.name } }, 200,
@@ -279,15 +318,15 @@ export async function POST(req: Request, ctx: { params: Promise<{ path: string[]
       const email = safeText(data.email, 120).toLowerCase();
       const password = String(data.password || "");
       const result = await mutate((state) => {
-        const limit = checkLoginLimit(state, `patient:${email}`);
+        const limit = checkLoginLimit(state, `patient:${requestIp(req)}:${email}`);
         if (limit) return { error: limit, status: 429 };
         const patient = state.patients.find((p) => p.email === email && p.passwordHash);
         if (!patient || !verifyPassword(password, patient.passwordHash)) {
-          recordLoginFail(state, `patient:${email}`);
+          recordLoginFail(state, `patient:${requestIp(req)}:${email}`);
           return { error: "الإيميل أو كلمة المرور غلط", status: 401 };
         }
         if (patient.blocked) return { error: "الحساب موقوف، كلّم العيادة", status: 403 };
-        delete state.loginAttempts[`patient:${email}`];
+        delete state.loginAttempts[`patient:${requestIp(req)}:${email}`];
         patient.lastLoginAt = new Date().toISOString();
         return { patient };
       });
@@ -321,6 +360,9 @@ export async function POST(req: Request, ctx: { params: Promise<{ path: string[]
       const result = await mutate(async (state) => {
         const patient = state.patients.find((p) => p.id === s.id);
         if (!patient || patient.blocked) return { error: "الحساب غير متاح، كلّم العيادة", status: 403 };
+        if (!consumeRateLimit(state, `booking:${patient.id}`, 20, 60 * 60 * 1000)) {
+          return { error: "حجوزات كتير في وقت قصير، استنى شوية أو كلّم العيادة", status: 429 };
+        }
         const services = state.services.filter((sv) => sv.active && serviceIds.includes(sv.id));
         if (services.length !== serviceIds.length) return { error: "في خدمة غير متاحة حاليًا", status: 400 };
         const day = availability(state, doctorId).find((d) => d.date === date);
@@ -380,7 +422,10 @@ export async function POST(req: Request, ctx: { params: Promise<{ path: string[]
         return err("اكتب الاسم ورقم موبايل صحيح ورسالتك");
       }
       if (email && !isEmail(email)) return err("اكتب بريد إلكتروني صحيح أو سيبه فاضي");
-      await mutate(async (state) => {
+      const contactResult = await mutate(async (state) => {
+        if (!consumeRateLimit(state, `contact:${requestIp(req)}`, 5, 15 * 60 * 1000)) {
+          return { error: "رسائل كتير في وقت قصير، استنى شوية أو كلمنا واتساب", status: 429 };
+        }
         state.outbox.unshift({
           id: uid("out"), channel: "doctor_alert", to: state.settings.phone,
           title: `رسالة تواصل: ${subject}`,
@@ -389,7 +434,9 @@ export async function POST(req: Request, ctx: { params: Promise<{ path: string[]
         });
         audit(state, name, "رسالة تواصل من الموقع", subject);
         await processDue(state);
+        return { ok: true };
       });
+      if ("error" in contactResult) return err(contactResult.error as string, contactResult.status as number);
       return json({ ok: true, message: "وصلتنا رسالتك، هنرد عليك في أقرب وقت عمل" });
     }
 
@@ -402,17 +449,19 @@ export async function POST(req: Request, ctx: { params: Promise<{ path: string[]
       if (!adminEmail || !adminPassword) {
         return err("حساب الأدمن لسه ما اتضبطش: حط ADMIN_EMAIL وADMIN_PASSWORD في متغيرات بيئة الاستضافة واعمل إعادة نشر", 503);
       }
+      if (process.env.NODE_ENV === "production" && adminPassword.length < 12) {
+        return err("ADMIN_PASSWORD ضعيفة: خليها 12 حرفًا أو أكثر في متغيرات بيئة الاستضافة ثم أعد النشر", 503);
+      }
       const result = await mutate((state) => {
-        const limit = checkLoginLimit(state, `admin:${email}`);
+        const limit = checkLoginLimit(state, `admin:${requestIp(req)}:${email}`);
         if (limit) return { error: limit, status: 429 };
-        const okEmail = email === adminEmail;
-        const okPass = password.length === adminPassword.length &&
-          crypto.timingSafeEqual(Buffer.from(password), Buffer.from(adminPassword));
+        const okEmail = safeEqualText(email, adminEmail);
+        const okPass = safeEqualText(password, adminPassword);
         if (!okEmail || !okPass) {
-          recordLoginFail(state, `admin:${email}`);
+          recordLoginFail(state, `admin:${requestIp(req)}:${email}`);
           return { error: "بيانات الدخول غلط", status: 401 };
         }
-        delete state.loginAttempts[`admin:${email}`];
+        delete state.loginAttempts[`admin:${requestIp(req)}:${email}`];
         audit(state, "الأدمن", "تسجيل دخول", email);
         return { ok: true };
       });
@@ -647,7 +696,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ path: string[]
       const cronSecret = process.env.CRON_SECRET || "";
       const given = req.headers.get("x-cron-secret") || safeText(data.secret, 200);
       if (!cronSecret) return err("CRON_SECRET غير مضبوط، نقطة الجدولة مقفولة بأمان", 503);
-      if (given !== cronSecret) return err("غير مصرح", 401);
+      if (!safeEqualText(given, cronSecret)) return err("غير مصرح", 401);
       const processed = await mutate(async (state) => {
         const n = await processDue(state);
         if (n) audit(state, "النظام", "تشغيل مجدول للأوتوميشن", `اتعالج ${n} عنصر`);
@@ -665,8 +714,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ path: string[]
       const expected = secretField ? decryptValue(secretField.value) : "";
       if (!expected) return err("الـWebhook مقفول لحد ما تحفظ سر التحقق من صفحة التكاملات", 503);
       const given = req.headers.get("x-webhook-secret") || "";
-      const ok = given.length === expected.length &&
-        crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+      const ok = safeEqualText(given, expected);
       if (!ok) return err("توقيع غير صحيح", 401);
       await mutate((st) => audit(st, "النظام", `Webhook وارد (${integrationId})`, "تم الاستلام والتحقق"));
       return json({ ok: true, received: true });
@@ -674,6 +722,6 @@ export async function POST(req: Request, ctx: { params: Promise<{ path: string[]
 
     return err("مسار غير موجود", 404);
   } catch (e) {
-    return err(`حصلت مشكلة في الخادم: ${(e as Error).message}`, 500);
+    return serverError(e);
   }
 }
